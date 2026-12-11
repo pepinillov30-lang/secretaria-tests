@@ -1,0 +1,23 @@
+{
+  "name": "Secretaria",
+  "short_name": "Secretaria",
+  "description": "Tu secretaria: notas, calendario y conversación por voz.",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#020408",
+  "theme_color": "#020408",
+  "start_url": ".",
+  "scope": ".",
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

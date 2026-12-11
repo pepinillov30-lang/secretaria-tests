@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Mascota — demo</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; }
+  body {
+    background: radial-gradient(120% 90% at 50% 0%, #16233d 0%, #0a0f1e 55%, #05070f 100%);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: #e8e4d8;
+    -webkit-user-select: none; user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .titulo {
+    position: fixed; top: 14px; left: 0; right: 0; text-align: center;
+    font-size: 12px; letter-spacing: .35em; color: #f5b942; opacity: .85;
+    text-transform: uppercase; pointer-events: none;
+  }
+  .pista {
+    position: fixed; bottom: 18px; left: 0; right: 0; text-align: center;
+    font-size: 13px; color: #9aa7bd; pointer-events: none; padding: 0 20px;
+  }
+  /* La mascota: tarjeta flotante con la imagen chibi */
+  #mascota {
+    position: absolute; left: 50%; top: 34%;
+    width: 200px; margin-left: -100px;
+    touch-action: none; cursor: grab;
+    filter: drop-shadow(0 14px 22px rgba(0,0,0,.55));
+    will-change: transform;
+  }
+  #mascota.arrastrando { cursor: grabbing; }
+  #mascota img {
+    display: block; width: 100%; height: auto;
+    border-radius: 28px; border: 3px solid #f5b942;
+    background: #0d1526;
+  }
+  /* Flotación continua (se pausa mientras se arrastra) */
+  #mascota.flotando { animation: flotar 3.2s ease-in-out infinite; }
+  @keyframes flotar {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-9px); }
+  }
+  /* Salto al saludar */
+  #mascota.saltar { animation: saltar .55s ease; }
+  @keyframes saltar {
+    0% { transform: translateY(0) rotate(0deg); }
+    30% { transform: translateY(-26px) rotate(-4deg); }
+    55% { transform: translateY(0) rotate(3deg); }
+    75% { transform: translateY(-10px) rotate(-2deg); }
+    100% { transform: translateY(0) rotate(0deg); }
+  }
+  /* Rebote al soltar tras arrastrar */
+  #mascota.rebotar { animation: rebotar .45s ease; }
+  @keyframes rebotar {
+    0% { transform: scale(1.08, .9); }
+    40% { transform: scale(.96, 1.05); }
+    100% { transform: scale(1, 1); }
+  }
+  /* Bocadillo de saludo */
+  #bocadillo {
+    position: absolute; left: 50%; transform: translateX(-50%);
+    bottom: calc(100% + 14px); width: max-content; max-width: 270px;
+    background: #fff7e0; color: #20242e; font-size: 16px; font-weight: 600;
+    padding: 10px 14px; border-radius: 16px; text-align: center;
+    box-shadow: 0 8px 20px rgba(0,0,0,.45);
+    opacity: 0; pointer-events: none; transition: opacity .25s ease;
+  }
+  #bocadillo::after {
+    content: ""; position: absolute; left: 50%; bottom: -8px; margin-left: -8px;
+    border: 8px solid transparent; border-top-color: #fff7e0; border-bottom: 0;
+  }
+  #bocadillo.visible { opacity: 1; }
+  /* Estado "atenta" */
+  .estado {
+    margin-top: 10px; display: flex; align-items: center; justify-content: center; gap: 7px;
+    font-size: 12px; letter-spacing: .18em; color: #9aa7bd; text-transform: uppercase;
+  }
+  .punto {
+    width: 9px; height: 9px; border-radius: 50%; background: #3ddc84;
+    box-shadow: 0 0 0 0 rgba(61,220,132,.6); animation: latido 1.8s ease-out infinite;
+  }
+  @keyframes latido {
+    0% { box-shadow: 0 0 0 0 rgba(61,220,132,.55); }
+    70% { box-shadow: 0 0 0 9px rgba(61,220,132,0); }
+    100% { box-shadow: 0 0 0 0 rgba(61,220,132,0); }
+  }
+</style>
+</head>
+<body>
+  <div class="titulo">Mascota · Demo</div>
+
+  <div id="mascota" class="flotando">
+    <div id="bocadillo">¡Hola Juanfran! ¿Qué hacemos hoy?</div>
+    <img src="mascota-rasta-chibi.png" alt="Mascota Rasta chibi saludando" draggable="false">
+    <div class="estado"><span class="punto"></span> Atenta</div>
+  </div>
+
+  <div class="pista">Arrastra a la mascota · Tócala para saludar</div>
+
+<script>
+(function () {
+  var mascota = document.getElementById('mascota');
+  var bocadillo = document.getElementById('bocadillo');
+  var saludos = [
+    '¡Hola Juanfran! ¿Qué hacemos hoy?',
+    '¿Te apunto algo?',
+    'Estoy atenta, dime.',
+    '¿Repasamos lo pendiente?'
+  ];
+  var indiceSaludo = 0;
+  var temporizadorBocadillo = null;
+  var temporizadorSalto = null;
+
+  // Posición inicial (centrada, 34% desde arriba)
+  var posX = window.innerWidth / 2 - 100;
+  var posY = window.innerHeight * 0.34;
+  var arrastrando = false;
+  var seHaMovido = false;
+  var ultimoX = 0, ultimoY = 0;
+  var desplazamientoX = 0, desplazamientoY = 0;
+
+  function aplicarPosicion() {
+    mascota.style.left = posX + 'px';
+    mascota.style.top = posY + 'px';
+    mascota.style.marginLeft = '0';
+  }
+
+  function limitarPosicion() {
+    var maxX = window.innerWidth - mascota.offsetWidth - 8;
+    var maxY = window.innerHeight - mascota.offsetHeight - 8;
+    if (posX < 8) posX = 8;
+    if (posY < 8) posY = 8;
+    if (posX > maxX) posX = maxX < 8 ? 8 : maxX;
+    if (posY > maxY) posY = maxY < 8 ? 8 : maxY;
+  }
+
+  function mostrarSaludo() {
+    bocadillo.textContent = saludos[indiceSaludo % saludos.length];
+    indiceSaludo++;
+    bocadillo.classList.add('visible');
+    if (temporizadorBocadillo) clearTimeout(temporizadorBocadillo);
+    temporizadorBocadillo = setTimeout(function () {
+      bocadillo.classList.remove('visible');
+    }, 3500);
+  }
+
+  function saltar() {
+    mascota.classList.remove('saltar');
+    void mascota.offsetWidth; /* reinicia la animación */
+    mascota.classList.add('saltar');
+    if (temporizadorSalto) clearTimeout(temporizadorSalto);
+    temporizadorSalto = setTimeout(function () {
+      mascota.classList.remove('saltar');
+    }, 600);
+  }
+
+  mascota.addEventListener('pointerdown', function (e) {
+    arrastrando = true;
+    seHaMovido = false;
+    ultimoX = e.clientX;
+    ultimoY = e.clientY;
+    desplazamientoX = e.clientX - posX;
+    desplazamientoY = e.clientY - posY;
+    mascota.classList.add('arrastrando');
+    mascota.classList.remove('flotando');
+    try { mascota.setPointerCapture(e.pointerId); } catch (err) { /* sin captura: sigue igual */ }
+    e.preventDefault();
+  });
+
+  mascota.addEventListener('pointermove', function (e) {
+    if (!arrastrando) return;
+    if (Math.abs(e.clientX - ultimoX) > 8 || Math.abs(e.clientY - ultimoY) > 8) {
+      seHaMovido = true;
+    }
+    posX = e.clientX - desplazamientoX;
+    posY = e.clientY - desplazamientoY;
+    limitarPosicion();
+    aplicarPosicion();
+  });
+
+  function terminarArrastre() {
+    if (!arrastrando) return;
+    arrastrando = false;
+    mascota.classList.remove('arrastrando');
+    if (seHaMovido) {
+      /* Al soltar tras arrastrar: pequeño rebote */
+      mascota.classList.remove('rebotar');
+      void mascota.offsetWidth;
+      mascota.classList.add('rebotar');
+      setTimeout(function () { mascota.classList.remove('rebotar'); }, 500);
+    } else {
+      /* Toque sin arrastrar: saluda */
+      saltar();
+      mostrarSaludo();
+    }
+    mascota.classList.add('flotando');
+  }
+
+  mascota.addEventListener('pointerup', terminarArrastre);
+  mascota.addEventListener('pointercancel', terminarArrastre);
+
+  /* Salto espontáneo de vez en cuando: está viva y atenta */
+  function saltoEspontaneo() {
+    if (!arrastrando) saltar();
+    setTimeout(saltoEspontaneo, 6000 + Math.random() * 4000);
+  }
+  setTimeout(saltoEspontaneo, 5000);
+
+  window.addEventListener('resize', function () {
+    limitarPosicion();
+    aplicarPosicion();
+  });
+
+  /* Posición inicial real al cargar */
+  limitarPosicion();
+  aplicarPosicion();
+})();
+</script>
+</body>
+</html>

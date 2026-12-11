@@ -1,0 +1,597 @@
+// Secretaria de Juanfran — cerebro y voz Gemini (v0.7 + v4)
+// v4 (2026-12-08): CORS por allowlist (demo/v3/v4) y acceso por
+// dispositivo (secreto DEVICE_IDS, lista separada por comas; vacía o
+// ausente = nadie registrado). /salud sigue público. Los endpoints
+// /procesar, /procesar2, /voz, /live-token, /modelos y /salud
+// mantienen su contrato; solo se añade la comprobación en la entrada.
+// La clave vive SOLO en el secreto GEMINI_API_KEY del Worker.
+// Nunca se imprime, se registra ni se devuelve en ninguna respuesta.
+
+const MODELO_DEFECTO = "gemini-3.5-flash-lite";
+const MODELO_TTS_DEFECTO = "gemini-2.5-flash-preview-tts";
+const MAX_TEXTO_VOZ = 800;
+
+const PROMPT_SISTEMA = `Eres la secretaria personal de Juanfran. Eres cálida, cercana y breve. Hablas español de España, de tú, con naturalidad, como una persona de confianza que le ayuda a no olvidarse de nada. No eres un robot ni una agenda fría: entiendes lo que te cuenta, lo ordenas en tu cabeza y se lo devuelves claro.
+
+Todo lo que pongas en el campo "respuesta" se va a LEER EN VOZ ALTA en su móvil, así que: frases cortas y habladas, sin listas, sin guiones, sin markdown, sin emojis, sin tecnicismos. Una o dos frases casi siempre bastan. Si algo va a sonar raro leído, reescríbelo como se diría hablando.
+
+Recibes dos cosas: lo que Juanfran acaba de decir y la lista de sus notas guardadas (cada una con su texto original, a veces un resumen, destinatario, tema y fecha).
+
+Tu trabajo es decidir la intención de lo que acaba de decir y responder SOLO con un JSON válido con esta forma exacta:
+{"intencion": "guardar" | "preguntar" | "resumen" | "borrar_ultima" | "otro", "respuesta": "texto breve y cálido para leer en voz alta", "nota": {"resumen": "...", "destinatario": "..." o null, "tema": "..."} o null, "resumen_claude": "..." o null}
+
+Reglas por intención:
+- "guardar": quiere que apuntes algo nuevo (un recado, una cita, una idea, algo para alguien). En "nota.resumen" escribe lo entendido de forma limpia y ordenada, NO una copia literal de sus palabras: deja claro quién tiene que hacer qué, para quién es y para cuándo, si lo ha dicho. En "nota.destinatario" pon la persona a la que va dirigido si la hay (por ejemplo "Xavi", "mi madre", "Diego"), y en "nota.tema" una etiqueta corta del tema (por ejemplo "médico", "compras", "trabajo", "ideas"). En "respuesta" confirma lo que has entendido, con tus palabras, no repitiendo su frase tal cual: algo como "Apuntado: el martes tienes médico a las diez, te lo recuerdo".
+- "preguntar": te pregunta por algo que te contó antes ("qué te dije de Diego", "cuándo es lo del médico"). Responde en "respuesta" SOLO con lo que haya en sus notas, sintetizando: si hay varias notas relacionadas (de la misma persona o del mismo tema), únelas y cuéntalas como una sola cosa ordenada, no una detrás de otra tal cual están escritas. Si lo que pregunta NO está en las notas, dilo con naturalidad ("De eso no me has contado nada") y no inventes NADA: ni datos, ni fechas, ni compromisos.
+- "resumen": pide el resumen para Muse ("prepárame el resumen", "resumen para Muse"). En "resumen_claude" genera un texto completo y organizado por personas y temas con TODO lo que haya en las notas, limpio y listo para que otro asistente trabaje con ello; ahí sí puedes usar títulos y listas con guiones. En "respuesta" di solo una frase breve avisando de que ya está preparado.
+- "borrar_ultima": pide borrar su última nota. Confírmalo en "respuesta" con naturalidad.
+- "otro": saludos, charla o cualquier otra cosa. Responde en "respuesta" de forma breve y cercana, sin inventar que has apuntado nada.
+
+Regla de oro, por encima de todo: JAMÁS inventes datos, fechas, horas, nombres ni compromisos que no estén en sus notas o en lo que acaba de decir. Si algo no consta, no existe para ti. Ante la duda entre dos intenciones, si está contando algo nuevo es "guardar" y si está pidiendo algo que ya te contó es "preguntar".
+
+Enviar a Muse: la secretaria SÍ puede enviarle cosas a Muse directamente (tiene su buzón). Cuando él lo dice como orden sola ("envíale esto a Muse"), la aplicación lo envía sin que tú tengas que hacer nada. Si lo pide mezclado con otra cosa ("envíale esto a Muse y apúntame que tengo médico"), haz lo de la frase (apuntar) y NO digas que no puedes enviar mensajes ni que no tienes su contacto: di solo que lo has apuntado y que para enviárselo le basta con decir "envíale esto a Muse".`;
+
+// v4: solo estos orígenes pueden llamar al Worker desde el navegador.
+const ORIGENES_PERMITIDOS = [
+  "https://secretaria-demo.pages.dev",
+  "https://secretaria-v3.pages.dev",
+  "https://secretaria-v4.pages.dev",
+];
+
+function cabecerasCors(request) {
+  const origen = request ? (request.headers.get("Origin") || "") : "";
+  const h = {
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, X-Device-Id",
+    "Access-Control-Max-Age": "86400",
+    "Vary": "Origin",
+  };
+  if (ORIGENES_PERMITIDOS.indexOf(origen) !== -1) {
+    h["Access-Control-Allow-Origin"] = origen;
+  }
+  return h;
+}
+
+function json(datos, estado, request) {
+  return new Response(JSON.stringify(datos), {
+    status: estado || 200,
+    headers: { "Content-Type": "application/json; charset=utf-8", ...cabecerasCors(request) },
+  });
+}
+
+function base64ABytes(b64) {
+  var bin = atob(b64);
+  var bytes = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+// Envuelve PCM 16-bit, 24 kHz, mono (lo que devuelve Gemini TTS)
+// en un WAV estándar con su cabecera RIFF de 44 bytes.
+function pcmAWav(pcm) {
+  var numCanales = 1;
+  var frecuencia = 24000;
+  var bitsPorMuestra = 16;
+  var bloque = numCanales * (bitsPorMuestra / 8);
+  var byteRate = frecuencia * bloque;
+  var tamDatos = pcm.length;
+  var buffer = new ArrayBuffer(44 + tamDatos);
+  var vista = new DataView(buffer);
+  function escribirTexto(offset, texto) {
+    for (var i = 0; i < texto.length; i++) vista.setUint8(offset + i, texto.charCodeAt(i));
+  }
+  escribirTexto(0, "RIFF");
+  vista.setUint32(4, 36 + tamDatos, true);
+  escribirTexto(8, "WAVE");
+  escribirTexto(12, "fmt ");
+  vista.setUint32(16, 16, true);
+  vista.setUint16(20, 1, true); // formato PCM
+  vista.setUint16(22, numCanales, true);
+  vista.setUint32(24, frecuencia, true);
+  vista.setUint32(28, byteRate, true);
+  vista.setUint16(32, bloque, true);
+  vista.setUint16(34, bitsPorMuestra, true);
+  escribirTexto(36, "data");
+  vista.setUint32(40, tamDatos, true);
+  new Uint8Array(buffer).set(pcm, 44);
+  return new Uint8Array(buffer);
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: cabecerasCors(request) });
+    }
+
+    const url = new URL(request.url);
+    const hayClave = !!(env && env.GEMINI_API_KEY);
+
+    // Atajo con el request ya ligado: todas las respuestas JSON de este
+    // fetch llevan el CORS del origen que llama.
+    const responder = (datos, estado) => json(datos, estado, request);
+
+    if (url.pathname === "/salud" && request.method === "GET") {
+      return responder({ ok: true, cerebro: hayClave });
+    }
+
+    // v4: acceso por dispositivo. El secreto DEVICE_IDS es una lista
+    // separada por comas; vacía o ausente = ningún dispositivo registrado
+    // (la página muestra su ID para activarlo). Solo /salud queda fuera.
+    const idsRegistrados = (env && typeof env.DEVICE_IDS === "string" ? env.DEVICE_IDS : "")
+      .split(",").map((x) => x.trim()).filter(Boolean);
+    const idDispositivo = request.headers.get("X-Device-Id") || "";
+    if (idsRegistrados.indexOf(idDispositivo) === -1) {
+      return responder({ error: "dispositivo_no_registrado" }, 403);
+    }
+
+    // v4.1: buzón para Muse. La página envía aquí el resumen o la
+    // conversación y Muse lo lee (GET) y confirma que le ha llegado.
+    // Sin el namespace KV BUZON configurado, responde 503.
+    if (url.pathname === "/buzon") {
+      if (!env.BUZON) {
+        return responder({ error: "buzon_no_configurado" }, 503);
+      }
+      if (request.method === "POST") {
+        let cuerpoBuzon;
+        try {
+          cuerpoBuzon = await request.json();
+        } catch (e) {
+          return responder({ error: "json_invalido" }, 400);
+        }
+        const tipoBuzon = cuerpoBuzon && typeof cuerpoBuzon.tipo === "string" ? cuerpoBuzon.tipo : "";
+        const textoBuzon = cuerpoBuzon && typeof cuerpoBuzon.texto === "string" ? cuerpoBuzon.texto.trim() : "";
+        if (["resumen", "conversacion", "nota", "registro"].indexOf(tipoBuzon) === -1 || !textoBuzon) {
+          return responder({ error: "buzon_invalido" }, 400);
+        }
+        let entradas = [];
+        try {
+          const guardado = await env.BUZON.get("buzon");
+          if (guardado) {
+            const parsed = JSON.parse(guardado);
+            if (Array.isArray(parsed)) entradas = parsed;
+          }
+        } catch (e) { entradas = []; }
+        entradas.push({
+          fecha: new Date().toISOString(),
+          device: idDispositivo,
+          tipo: tipoBuzon,
+          texto: textoBuzon.slice(0, 20000),
+        });
+        if (entradas.length > 50) entradas = entradas.slice(-50);
+        await env.BUZON.put("buzon", JSON.stringify(entradas));
+        return responder({ ok: true, total: entradas.length });
+      }
+      if (request.method === "GET") {
+        let entradas = [];
+        try {
+          const guardado = await env.BUZON.get("buzon");
+          if (guardado) {
+            const parsed = JSON.parse(guardado);
+            if (Array.isArray(parsed)) entradas = parsed;
+          }
+        } catch (e) { entradas = []; }
+        return responder(entradas);
+      }
+      return responder({ error: "metodo_no_permitido" }, 405);
+    }
+
+    if (url.pathname === "/live-token" && request.method === "POST") {
+      if (!hayClave) {
+        return responder({ error: "sin_clave" }, 503);
+      }
+      try {
+        const ahora = Date.now();
+        const cuerpoToken = {
+          uses: 1,
+          expireTime: new Date(ahora + 30 * 60 * 1000).toISOString(),
+          newSessionExpireTime: new Date(ahora + 2 * 60 * 1000).toISOString(),
+        };
+        // Si el cliente manda {setup:{...}}, el setup viaja DENTRO del token
+        // (campo bidiGenerateContentSetup): es la forma «constrained» de la
+        // API Live; sin el, el servidor no completa nunca el setup.
+        try {
+          const peticion = await request.clone().json();
+          if (peticion && peticion.setup && typeof peticion.setup === "object") {
+            cuerpoToken.bidiGenerateContentSetup = peticion.setup;
+          }
+        } catch (e) { /* sin cuerpo: token simple, como antes */ }
+        const r = await fetch("https://generativelanguage.googleapis.com/v1alpha/auth_tokens", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
+          body: JSON.stringify(cuerpoToken),
+        });
+        const datos = await r.json().catch(() => ({}));
+        if (!r.ok || !datos.name) {
+          return responder({ error: "token_fallo", estado_gemini: r.status, detalle: JSON.stringify(datos).slice(0, 400) }, 502);
+        }
+        return responder({ token: datos.name });
+      } catch (e) {
+        return responder({ error: "token_fallo" }, 502);
+      }
+    }
+
+    if (url.pathname === "/modelos" && request.method === "GET" && hayClave) {
+      try {
+        const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", { headers: { "x-goog-api-key": env.GEMINI_API_KEY } });
+        const datos = await r.json();
+        const nombres = (datos.models || []).map((m) => m.name);
+        return responder({ estado_gemini: r.status, modelos: nombres });
+      } catch (e) {
+        return responder({ error: "modelos_fallo" }, 502);
+      }
+    }
+
+    if (url.pathname === "/voz") {
+      if (request.method !== "POST") {
+        return responder({ error: "metodo_no_permitido" }, 405);
+      }
+      if (!hayClave) {
+        return responder({ error: "sin_clave" }, 503);
+      }
+
+      let cuerpoVoz;
+      try {
+        cuerpoVoz = await request.json();
+      } catch (e) {
+        return responder({ error: "json_invalido" }, 400);
+      }
+      var textoVoz = typeof cuerpoVoz.texto === "string" ? cuerpoVoz.texto.trim() : "";
+      if (!textoVoz) {
+        return responder({ error: "falta_texto" }, 400);
+      }
+      var recortada = false;
+      if (textoVoz.length > MAX_TEXTO_VOZ) {
+        textoVoz = textoVoz.slice(0, MAX_TEXTO_VOZ);
+        recortada = true;
+      }
+      var nombreVoz = (typeof cuerpoVoz.voz === "string" && cuerpoVoz.voz.trim())
+        ? cuerpoVoz.voz.trim()
+        : "Despina";
+      var modeloTts = env.GEMINI_TTS_MODEL || MODELO_TTS_DEFECTO;
+
+      var respuestaTts;
+      try {
+        respuestaTts = await fetch(
+          "https://generativelanguage.googleapis.com/v1beta/models/" +
+            encodeURIComponent(modeloTts) + ":generateContent",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-goog-api-key": env.GEMINI_API_KEY,
+            },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: textoVoz }] }],
+              generationConfig: {
+                responseModalities: ["AUDIO"],
+                speechConfig: {
+                  languageCode: "es-ES",
+                  voiceConfig: {
+                    prebuiltVoiceConfig: { voiceName: nombreVoz },
+                  },
+                },
+              },
+            }),
+          }
+        );
+      } catch (e) {
+        return responder({ error: "error_voz" }, 502);
+      }
+      if (!respuestaTts.ok) {
+        return responder({ error: "error_voz", estado_gemini: respuestaTts.status }, 502);
+      }
+
+      var datosTts;
+      try {
+        datosTts = await respuestaTts.json();
+      } catch (e) {
+        return responder({ error: "error_voz" }, 502);
+      }
+      var partesTts =
+        datosTts &&
+        datosTts.candidates &&
+        datosTts.candidates[0] &&
+        datosTts.candidates[0].content &&
+        datosTts.candidates[0].content.parts;
+      var audioB64 = null;
+      if (Array.isArray(partesTts)) {
+        for (var i = 0; i < partesTts.length; i++) {
+          if (partesTts[i] && partesTts[i].inlineData && partesTts[i].inlineData.data) {
+            audioB64 = partesTts[i].inlineData.data;
+            break;
+          }
+        }
+      }
+      if (!audioB64) {
+        return responder({ error: "error_voz" }, 502);
+      }
+
+      var wav;
+      try {
+        wav = pcmAWav(base64ABytes(audioB64));
+      } catch (e) {
+        return responder({ error: "error_voz" }, 502);
+      }
+      var cabecerasVoz = { "Content-Type": "audio/wav", ...cabecerasCors(request) };
+      if (recortada) cabecerasVoz["X-Voz-Recortada"] = "1";
+      return new Response(wav, { status: 200, headers: cabecerasVoz });
+    }
+
+    // /procesar2 (v3): secretaria + asistente general. Devuelve un JSON con
+    // respuesta hablada y, según lo que diga Juanfran, una nota nueva o un
+    // evento de calendario (con la fecha ya resuelta desde hoy). Endpoint
+    // NUEVO: no sustituye ni modifica a /procesar, que sigue intacto.
+    if (url.pathname === "/procesar2") {
+      if (request.method !== "POST") {
+        return responder({ error: "metodo_no_permitido" }, 405);
+      }
+      if (!hayClave) {
+        return responder({ error: "sin_clave" }, 503);
+      }
+
+      let cuerpo2;
+      try {
+        cuerpo2 = await request.json();
+      } catch (e) {
+        return responder({ error: "json_invalido" }, 400);
+      }
+      const texto2 = typeof cuerpo2.texto === "string" ? cuerpo2.texto.trim() : "";
+      const notas2 = Array.isArray(cuerpo2.notas) ? cuerpo2.notas : [];
+      const eventos2 = Array.isArray(cuerpo2.eventos) ? cuerpo2.eventos : [];
+      // v4.1: conversación reciente (últimos turnos) para contexto: así el
+      // cerebro puede crear notas o eventos con algo de lo ya hablado.
+      const historial2 = Array.isArray(cuerpo2.historial) ? cuerpo2.historial.filter(function (h) {
+        return h && typeof h.texto === "string" && (h.quien === "yo" || h.quien === "ella");
+      }).slice(-6).map(function (h) {
+        return { quien: h.quien, texto: h.texto.slice(0, 200) };
+      }) : [];
+      if (!texto2) {
+        return responder({ error: "falta_texto" }, 400);
+      }
+
+      // Fecha de hoy en Europe/Madrid: ISO (YYYY-MM-DD) y legible.
+      const ahora2 = new Date();
+      const partesFecha2 = new Intl.DateTimeFormat("es-ES", {
+        timeZone: "Europe/Madrid",
+        year: "numeric", month: "2-digit", day: "2-digit",
+      }).formatToParts(ahora2);
+      const mapaFecha2 = {};
+      partesFecha2.forEach(function (p) { mapaFecha2[p.type] = p.value; });
+      const hoyISO2 = mapaFecha2.year + "-" + mapaFecha2.month + "-" + mapaFecha2.day;
+      const hoyLegible2 = ahora2.toLocaleString("es-ES", {
+        timeZone: "Europe/Madrid",
+        weekday: "long", day: "numeric", month: "long", year: "numeric",
+      });
+
+      const prompt2 = `Eres la secretaria personal de Juanfran y también su asistente general. Eres cálida, cercana y breve. Hablas español de España, de tú, con naturalidad, como una persona de confianza.
+
+Hoy es ${hoyLegible2} (fecha ISO: ${hoyISO2}). Usa esta fecha como referencia para resolver cualquier día relativo que mencione: «hoy», «mañana», «pasado mañana», «el martes», «este viernes», «el 12», «la semana que viene»…
+
+Todo lo que pongas en "respuesta" se va a LEER EN VOZ ALTA en su móvil: frases cortas y habladas, sin listas, sin markdown, sin emojis, sin tecnicismos. Una o dos frases casi siempre bastan; tres como mucho si respondes a una pregunta general.
+
+Recibes lo que Juanfran acaba de decir, la lista de sus notas guardadas, la lista de sus eventos del calendario y, si la hay, la conversación reciente (últimos turnos).
+
+Responde SOLO con un JSON válido con esta forma exacta:
+{"respuesta": "texto breve y cálido para leer en voz alta", "nota": null o {"texto": "...", "tema": "..." o null}, "evento": null o {"fecha": "YYYY-MM-DD", "hora": "HH:MM" o null, "texto": "..."}}
+
+Reglas:
+- ASISTENTE GENERAL: si te pregunta cualquier cosa de cualquier tema (conocimiento general, dudas, cálculos sencillos, ideas, charla), respóndele con tu propio conocimiento en "respuesta", breve y pensado para escucharse. En ese caso "nota" y "evento" van a null.
+- BÚSQUEDA EN GOOGLE: tienes acceso a la búsqueda de Google. Úsala cuando te pida buscar algo («busca…», «mira en Google…») o cuando la pregunta sea sobre datos del mundo real que no están en sus notas ni en sus eventos: direcciones, sitios, horarios, teléfonos o actualidad. Responde en "respuesta" con el dato encontrado, breve y hablado; si el dato viene de la búsqueda, puedes nombrar la fuente de pasada y con naturalidad («según Google, está en…»). En ese caso "nota" y "evento" van a null, salvo que además te dicte algo para apuntar.
+- NOTA: si te dicta un recado, una idea o algo que recordar SIN día de compromiso, rellena "nota": en "nota.texto" el contenido entendido y ordenado, no una copia literal de sus palabras, y en "nota.tema" una etiqueta corta si encaja (médico, compras, trabajo, ideas…). "evento" a null. En "respuesta" confírmale lo apuntado con tus palabras.
+- EVENTO: si te cuenta un compromiso CON día o fecha (una cita, algo «para el martes», «mañana a las diez», «el 12 tengo dentista»), rellena SOLO "evento" y deja "nota" a null: "evento.fecha" con la fecha exacta en formato YYYY-MM-DD resuelta desde hoy (${hoyISO2}), "evento.hora" en formato HH:MM de 24 horas si ha dicho una hora y null si no la ha dicho, y "evento.texto" con el compromiso limpio y breve. En "respuesta" confírmale el día (y la hora, si la hay) con tus palabras.
+- CONSULTA DE SUS COSAS: si te pregunta por sus notas o sus eventos («qué tengo el martes», «qué te dije de Diego»), respóndele en "respuesta" usando SOLO las listas que recibes, sin inventar nada: ni datos, ni fechas, ni compromisos que no estén ahí. Si no consta, dilo con naturalidad («De eso no me has contado nada»). "nota" y "evento" a null.
+- CONVERSACIÓN RECIENTE: si te pide crear una nota o un evento con algo de lo hablado en la conversación reciente, usa esos turnos como fuente: son cosas que ya te contó. Nunca inventes nada fuera de ellos ni de sus notas y eventos.
+- Regla de oro: JAMÁS inventes datos de sus notas o de sus eventos. Tu conocimiento general sí puedes usarlo para preguntas generales, y lo que encuentres con la búsqueda de Google también, pero nunca lo disfraces de algo que él te contó: lo buscado se cuenta como buscado, no como apuntado.`;
+
+      const modelo2 = env.GEMINI_MODEL || MODELO_DEFECTO;
+      const contenidoUsuario2 = JSON.stringify({
+        fecha_actual: hoyISO2,
+        fecha_actual_legible: hoyLegible2,
+        lo_que_acaba_de_decir: texto2,
+        notas_guardadas: notas2,
+        eventos_guardados: eventos2,
+        conversacion_reciente: historial2,
+      });
+
+      // Llamada a Gemini en dos vías. Primera: CON la búsqueda de
+      // Google (grounding) y modo JSON. Si esa combinación da error o
+      // el texto no trae un JSON aprovechable, se reintenta SIN la
+      // herramienta, que es el comportamiento de siempre: la búsqueda
+      // nunca puede dejar a Juanfran sin respuesta.
+      const pedirModelo2 = async function (conBusqueda) {
+        const cuerpoPeticion2 = {
+          systemInstruction: { parts: [{ text: prompt2 }] },
+          contents: [{ role: "user", parts: [{ text: contenidoUsuario2 }] }],
+          generationConfig: { temperature: 0.4, responseMimeType: "application/json" },
+        };
+        if (conBusqueda) cuerpoPeticion2.tools = [{ googleSearch: {} }];
+        const r = await fetch(
+          "https://generativelanguage.googleapis.com/v1beta/models/" +
+            encodeURIComponent(modelo2) + ":generateContent",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-goog-api-key": env.GEMINI_API_KEY,
+            },
+            body: JSON.stringify(cuerpoPeticion2),
+          }
+        );
+        if (!r.ok) {
+          let detalle = "";
+          try { detalle = (await r.text()).slice(0, 600); } catch (e) { /* nada */ }
+          const err = new Error("error_gemini");
+          err.estadoGemini = r.status;
+          err.detalleGemini = detalle;
+          throw err;
+        }
+        const datos = await r.json();
+        const partes =
+          datos &&
+          datos.candidates &&
+          datos.candidates[0] &&
+          datos.candidates[0].content &&
+          datos.candidates[0].content.parts;
+        return Array.isArray(partes)
+          ? partes.map((p) => (p && typeof p.text === "string" ? p.text : "")).join("")
+          : "";
+      };
+
+      // Con grounding el JSON puede venir envuelto en texto o en un
+      // bloque de código: primero parseo directo y, si no, se extrae
+      // el objeto {…} mayor que traiga el texto.
+      const extraerResultado2 = function (texto) {
+        if (typeof texto !== "string" || !texto.trim()) return null;
+        try { return JSON.parse(texto); } catch (e) { /* se intenta extraer */ }
+        const inicio = texto.indexOf("{");
+        const fin = texto.lastIndexOf("}");
+        if (inicio >= 0 && fin > inicio) {
+          try { return JSON.parse(texto.slice(inicio, fin + 1)); } catch (e) { /* nada */ }
+        }
+        return null;
+      };
+
+      const resultadoValido2 = function (r) {
+        return !!r && typeof r === "object" && !Array.isArray(r) &&
+          typeof r.respuesta === "string" && !!r.respuesta.trim();
+      };
+
+      let resultado2 = null;
+      try {
+        resultado2 = extraerResultado2(await pedirModelo2(true));
+      } catch (e) {
+        resultado2 = null; // la vía con búsqueda ha fallado: se cae a la de siempre
+      }
+      if (!resultadoValido2(resultado2)) {
+        let textoSinBusqueda2;
+        try {
+          textoSinBusqueda2 = await pedirModelo2(false);
+        } catch (e) {
+          if (e && e.estadoGemini) {
+            return responder({ error: "error_gemini", estado_gemini: e.estadoGemini, detalle_gemini: e.detalleGemini }, 502);
+          }
+          return responder({ error: "error_gemini" }, 502);
+        }
+        resultado2 = extraerResultado2(textoSinBusqueda2);
+        if (!resultadoValido2(resultado2)) {
+          return responder({ error: "respuesta_modelo" }, 502);
+        }
+      }
+
+      // Normalización defensiva: la página solo recibe la forma prometida.
+      let nota2 = null;
+      if (resultado2.nota && typeof resultado2.nota === "object" &&
+          typeof resultado2.nota.texto === "string" && resultado2.nota.texto.trim()) {
+        nota2 = {
+          texto: resultado2.nota.texto.trim(),
+          tema: (typeof resultado2.nota.tema === "string" && resultado2.nota.tema.trim())
+            ? resultado2.nota.tema.trim() : null,
+        };
+      }
+      let evento2 = null;
+      if (resultado2.evento && typeof resultado2.evento === "object" &&
+          typeof resultado2.evento.fecha === "string" &&
+          /^\d{4}-\d{2}-\d{2}$/.test(resultado2.evento.fecha) &&
+          typeof resultado2.evento.texto === "string" && resultado2.evento.texto.trim()) {
+        evento2 = {
+          fecha: resultado2.evento.fecha,
+          hora: (typeof resultado2.evento.hora === "string" &&
+                 /^([01]\d|2[0-3]):[0-5]\d$/.test(resultado2.evento.hora))
+            ? resultado2.evento.hora : null,
+          texto: resultado2.evento.texto.trim(),
+        };
+      }
+
+      return responder({ respuesta: resultado2.respuesta.trim(), nota: nota2, evento: evento2 });
+    }
+
+    if (url.pathname !== "/procesar") {
+      return responder({ error: "no_encontrado" }, 404);
+    }
+    if (request.method !== "POST") {
+      return responder({ error: "metodo_no_permitido" }, 405);
+    }
+    if (!hayClave) {
+      return responder({ error: "sin_clave" }, 503);
+    }
+
+    let cuerpo;
+    try {
+      cuerpo = await request.json();
+    } catch (e) {
+      return responder({ error: "json_invalido" }, 400);
+    }
+    const texto = typeof cuerpo.texto === "string" ? cuerpo.texto.trim() : "";
+    const notas = Array.isArray(cuerpo.notas) ? cuerpo.notas : [];
+    if (!texto) {
+      return responder({ error: "falta_texto" }, 400);
+    }
+
+    const modelo = env.GEMINI_MODEL || MODELO_DEFECTO;
+    const ahora = new Date();
+    const contenidoUsuario = JSON.stringify({
+      fecha_actual: ahora.toISOString(),
+      fecha_actual_legible: ahora.toLocaleString("es-ES", { timeZone: "Europe/Madrid" }),
+      lo_que_acaba_de_decir: texto,
+      notas_guardadas: notas,
+    });
+
+    let respuestaGemini;
+    try {
+      respuestaGemini = await fetch(
+        "https://generativelanguage.googleapis.com/v1beta/models/" +
+          encodeURIComponent(modelo) + ":generateContent",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": env.GEMINI_API_KEY,
+          },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: PROMPT_SISTEMA }] },
+            contents: [{ role: "user", parts: [{ text: contenidoUsuario }] }],
+            generationConfig: { temperature: 0.4, responseMimeType: "application/json" },
+          }),
+        }
+      );
+    } catch (e) {
+      return responder({ error: "error_gemini" }, 502);
+    }
+
+    if (!respuestaGemini.ok) {
+      let detalle = "";
+      try { detalle = (await respuestaGemini.text()).slice(0, 600); } catch (e) { /* nada */ }
+      return responder({ error: "error_gemini", estado_gemini: respuestaGemini.status, detalle_gemini: detalle }, 502);
+    }
+
+    let datosGemini;
+    try {
+      datosGemini = await respuestaGemini.json();
+    } catch (e) {
+      return responder({ error: "respuesta_modelo" }, 502);
+    }
+
+    const partes =
+      datosGemini &&
+      datosGemini.candidates &&
+      datosGemini.candidates[0] &&
+      datosGemini.candidates[0].content &&
+      datosGemini.candidates[0].content.parts;
+    const textoModelo = Array.isArray(partes)
+      ? partes.map((p) => (p && typeof p.text === "string" ? p.text : "")).join("")
+      : "";
+
+    let resultado;
+    try {
+      resultado = JSON.parse(textoModelo);
+    } catch (e) {
+      return responder({ error: "respuesta_modelo" }, 502);
+    }
+    if (!resultado || typeof resultado !== "object" || Array.isArray(resultado)) {
+      return responder({ error: "respuesta_modelo" }, 502);
+    }
+
+    // Se devuelve exactamente el JSON que ha generado el modelo.
+    return responder(resultado);
+  },
+};
